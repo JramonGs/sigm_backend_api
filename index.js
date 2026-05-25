@@ -119,86 +119,45 @@ app.get('/health', (req, res) => {
 
 /*
  * Endpoint: POST /api/registro
- * Propósito: Ruta pública para registrar una nueva empresa y su primer usuario (Gerente).
- * Requiere: Transacción SQL para asegurar la atomicidad (o todo o nada).
+ * Propósito: Ruta pública para registrar un nuevo usuario (Gerente) en la plataforma local.
  */
-app.post('/api/registro', async (req, res) => { // Define la ruta y el método HTTP (Hypertext Transfer Protocol) POST.
+app.post('/api/registro', async (req, res) => {
     
     // 1. Obtener datos del cuerpo (body) de la petición HTTP.
-    // 'req.body' es el objeto JSON que envía el frontend.
-    const { email, contrasena, nombre_empresa } = req.body; // Desestructuración de objeto.
+    const { email, contrasena, nombre_completo } = req.body; 
 
     // 2. Validación de entrada (Input Validation).
-    if (!email || !contrasena || !nombre_empresa) { 
-        // Si faltan campos, devuelve un error 400 (Bad Request).
+    if (!email || !contrasena || !nombre_completo) { 
         return res.status(400).json({ error: 'Todos los campos son obligatorios.' });
     }
 
-    // 3. Hashear la contraseña
-    // Genera un "salt" (una cadena aleatoria) para añadir a la contraseña antes de hashear.
-    // Esto previene ataques de "tabla arcoíris" (rainbow table). 10 rondas es un buen balance de seguridad/velocidad.
-    const salt = await bcrypt.genSalt(10); 
-    // Hashea la contraseña del usuario combinada con el salt.
-    const contrasena_hash = await bcrypt.hash(contrasena, salt); 
-
-    // 4. Adquirir un Cliente del Pool para una Transacción.
-    // Una transacción SQL (Structured Query Language) agrupa múltiples operaciones. 
-    // Si una falla, todas se revierten (ROLLBACK).
-    const cliente = await pool.connect(); // Obtiene una conexión (cliente) del pool.
-
     try {
-        // --- INICIO DE LA TRANSACCIÓN ---
-        // Envía el comando SQL 'BEGIN' para iniciar la transacción.
-        await cliente.query('BEGIN');
+        // 3. Hashear la contraseña
+        const salt = await bcrypt.genSalt(10); 
+        const contrasena_hash = await bcrypt.hash(contrasena, salt); 
 
-        // 5. Operación 1: Insertar la nueva micro_empresa
-        const query_empresa = `
-            INSERT INTO micro_empresas (nombre) 
-            VALUES ($1) 
-            RETURNING id
-        `; // $1 es un "placeholder" para prevenir Inyección SQL.
-           // "RETURNING id" devuelve el ID recién generado por la BD.
-        
-        // Ejecuta la consulta (query) pasando los valores de forma segura.
-        const resultado_empresa = await cliente.query(query_empresa, [nombre_empresa]); 
-        // Captura el ID de la empresa recién creada.
-        const nueva_empresa_id = resultado_empresa.rows[0].id; 
-
-        // 6. Operación 2: Insertar el nuevo usuario (Gerente)
+        // 4. Insertar el nuevo usuario (Gerente)
         const query_usuario = `
-            INSERT INTO usuarios (email, contrasena_hash, empresa_id, rol) 
+            INSERT INTO usuarios (email, contrasena_hash, nombre_completo, rol) 
             VALUES ($1, $2, $3, $4)
-        `; // $1, $2... son los placeholders.
+            RETURNING id, email, nombre_completo, rol
+        `;
         
-        // Ejecuta la segunda consulta, usando el ID de la empresa creada (nueva_empresa_id).
-        await cliente.query(query_usuario, [email, contrasena_hash, nueva_empresa_id, 'Gerente']); 
-
-        // 7. Si ambas operaciones tuvieron éxito, confirma la transacción.
-        await cliente.query('COMMIT'); // Envía el comando SQL 'COMMIT'.
+        const resultado = await pool.query(query_usuario, [email, contrasena_hash, nombre_completo, 'Gerente']); 
         
-        // --- FIN DE LA TRANSACCIÓN ---
-        
-        // Responde al cliente con un estado HTTP 201 (Created).
-        res.status(201).json({ mensaje: 'Empresa y usuario registrados con éxito.' }); 
+        res.status(201).json({ 
+            mensaje: 'Usuario gerente registrado con éxito.',
+            usuario: resultado.rows[0]
+        }); 
 
     } catch (error) {
-        // 8. Si cualquier 'await' dentro del 'try' falla, se ejecuta el 'catch'.
-        // Deshace todos los cambios hechos en esta transacción.
-        await cliente.query('ROLLBACK'); // Envía el comando SQL 'ROLLBACK'.
-
         // Manejo de error específico: Violación de restricción 'UNIQUE'.
-        if (error.code === '23505') { // '23505' es el código de error de PG para 'unique_violation'.
+        if (error.code === '23505') {
             return res.status(400).json({ error: 'El correo electrónico ya está en uso.' }); 
         }
         
-        console.error(error); // Muestra el error en la consola del servidor (para debugging).
-        // Responde con un error genérico 500 (Internal Server Error).
+        console.error(error);
         res.status(500).json({ error: 'Error interno del servidor.' }); 
-
-    } finally {
-        // 9. Siempre (ya sea éxito o error) libera el cliente.
-        // Esto devuelve la conexión al pool para que otro usuario la pueda usar.
-        cliente.release(); 
     }
 });
 
@@ -206,93 +165,97 @@ app.post('/api/registro', async (req, res) => { // Define la ruta y el método H
  * Endpoint: POST /api/login
  * Propósito: Ruta pública para autenticar un usuario y devolver un JWT.
  */
-app.post('/api/login', async (req, res) => { // Ruta pública.
+app.post('/api/login', async (req, res) => {
     
     // 1. Obtener credenciales del body.
-    const { email, contrasena } = req.body; // (obtener datos).
+    const { email, contrasena } = req.body; 
 
     // 2. Validación de entrada.
     if (!email || !contrasena) {
-        return res.status(400).json({ error: 'Email y contraseña son obligatorios.' }); // (validación).
+        return res.status(400).json({ error: 'Email y contraseña son obligatorios.' });
     }
 
     try {
         // 3. Buscar al usuario en la BD por su email.
-        const query_usuario = 'SELECT * FROM usuarios WHERE email = $1'; // (query SQL).
-        const resultado = await pool.query(query_usuario, [email]); // (ejecutar query).
+        const query_usuario = 'SELECT * FROM usuarios WHERE email = $1';
+        const resultado = await pool.query(query_usuario, [email]);
 
         // 4. Verificar si el usuario existe.
-        if (resultado.rowCount === 0) { // rowCount es la cantidad de filas devueltas.
-            // Devuelve un error 401 (Unauthorized). Usamos un mensaje genérico
-            // para no darle pistas a un atacante (ej. "el usuario no existe").
+        if (resultado.rowCount === 0) {
             return res.status(401).json({ error: 'Credenciales inválidas.' }); 
         }
 
         // 5. El usuario existe, obtener sus datos.
-        const usuario = resultado.rows[0]; // (obtener fila).
+        const usuario = resultado.rows[0];
 
         // 6. Comparar la contraseña enviada con el hash guardado en la BD.
-        // bcrypt.compare hace el proceso de hashear la 'contrasena' enviada y compararla con el 'usuario.contrasena_hash'.
         const es_contrasena_valida = await bcrypt.compare(contrasena, usuario.contrasena_hash); 
 
-        if (!es_contrasena_valida) { // Si la comparación falla.
-            return res.status(401).json({ error: 'Credenciales inválidas.' }); // (error 401).
+        if (!es_contrasena_valida) {
+            return res.status(401).json({ error: 'Credenciales inválidas.' });
         }
 
         // 7. Si la contraseña es válida, crear el Token JWT.
-        // El "payload" (carga útil) es la información que guardamos DENTRO del token.
-        // NO incluir datos sensibles aquí, ya que el payload es visible (aunque no modificable).
         const payload = {
             id: usuario.id,
             rol: usuario.rol,
-            empresa_id: usuario.empresa_id
+            nombre_completo: usuario.nombre_completo
         }; 
 
         // 8. Firmar el token.
         const token = jwt.sign(
-            payload, // La información a guardar.
-            process.env.JWT_SECRET, // El "secreto" (del .env) usado para la firma criptográfica.
-            { expiresIn: '1h' } // Opciones: el token expira en 1 hora.
+            payload,
+            process.env.JWT_SECRET,
+            { expiresIn: '1h' }
         ); 
 
         // 9. Enviar el token JWT al cliente (frontend).
-        res.json({ token: token }); // (enviar respuesta).
+        res.json({ token: token });
 
     } catch (error) { 
-        console.error(error); // (log de error).
-        res.status(500).json({ error: 'Error interno del servidor.' }); // (error 500).
+        console.error(error);
+        res.status(500).json({ error: 'Error interno del servidor.' });
     }
 });
 
 /*
  * Endpoint: GET /api/productos
- * Propósito: Ruta protegida para obtener TODOS los productos de la empresa del usuario.
+ * Propósito: Ruta protegida para obtener TODOS los productos.
+ * Acepta parámetros de consulta (req.query) para ordenamiento dinámico.
  */
-// Esta ruta usa el middleware 'verificar_token'. Si el token no es válido,
-// la petición ni siquiera llegará al 'async (req, res)'.
 app.get('/api/productos', verificar_token, async (req, res) => { 
     try {
-        // 1. Obtener 'empresa_id' del token.
-        // 'req.usuario_actual' fue inyectado por el middleware 'verificar_token'.
-        const { empresa_id } = req.usuario_actual; 
+        const { ordenar_por, orden } = req.query;
+        let col_orden = 'prod.nombre';
+        let dir_orden = 'ASC';
+
+        if (ordenar_por === 'id') {
+            col_orden = 'prod.id';
+        } else if (ordenar_por === 'nombre') {
+            col_orden = 'prod.nombre';
+        } else if (ordenar_por === 'stock' || ordenar_por === 'inventario') {
+            col_orden = 'prod.inventario';
+        } else if (ordenar_por === 'precio') {
+            col_orden = 'prod.precio';
+        }
+
+        if (orden === 'desc' || orden === 'DESC') {
+            dir_orden = 'DESC';
+        } else if (orden === 'asc' || orden === 'ASC') {
+            dir_orden = 'ASC';
+        }
         
-        // 2. Definir la consulta SQL.
-        // Se usa un LEFT JOIN (un tipo de unión de tablas) para traer también el
-        // nombre del proveedor, aunque el producto no tenga uno asignado (mostraría NULL).
         const query_productos = `
             SELECT
                 prod.*,
                 prov.nombre AS nombre_proveedor
             FROM productos prod
             LEFT JOIN proveedores prov ON prod.proveedor_id = prov.id
-            WHERE prod.empresa_id = $1
-            ORDER BY prod.nombre ASC
-        `; // "prod" y "prov" son alias de tabla. "ASC" es orden ascendente.
+            ORDER BY ${col_orden} ${dir_orden}
+        `; 
 
-        // 3. Ejecutar la consulta filtrando por la empresa del token.
-        const resultado = await pool.query(query_productos, [empresa_id]); 
+        const resultado = await pool.query(query_productos); 
 
-        // 4. Devolver la lista (array) de productos.
         res.json(resultado.rows); 
 
     } catch (error) { 
@@ -307,41 +270,32 @@ app.get('/api/productos', verificar_token, async (req, res) => {
  */
 app.post('/api/productos', verificar_token, async (req, res) => { 
     try {
-        // 1. Verificar el ROL (Autorización o AuthZ).
-        const { rol, empresa_id } = req.usuario_actual; // (obtener datos del token).
+        const { rol } = req.usuario_actual; 
         
-        if (rol !== 'Gerente') { // Si no es gerente.
-            // Devuelve un error 403 (Forbidden). El usuario está autenticado (401)
-            // pero no tiene permisos (403).
+        if (rol !== 'Gerente') { 
             return res.status(403).json({ error: 'Acceso denegado. Se requiere rol de Gerente.' }); 
         }
 
-        // 2. Obtener datos del producto del body.
-        const { nombre, inventario, precio , proveedor_id} = req.body; 
-        if (!nombre || inventario === undefined || !precio) { // (validación).
+        const { nombre, inventario, precio, proveedor_id } = req.body; 
+        if (!nombre || inventario === undefined || !precio) { 
             return res.status(400).json({ error: 'Faltan campos obligatorios (nombre, inventario, precio).' }); 
         }
 
-        // 3. Insertar en la BD.
         const query_insertar = `
-            INSERT INTO productos (empresa_id, nombre, inventario, precio, proveedor_id)
-            VALUES ($1, $2, $3, $4, $5)
-            RETURNING * `; // RETURNING * devuelve el objeto completo recién insertado.
+            INSERT INTO productos (nombre, inventario, precio, proveedor_id)
+            VALUES ($1, $2, $3, $4)
+            RETURNING * `;
 
-        // Usamos 'proveedor_id || null' para asegurar que se inserte NULL si viene undefined o vacío.
-        const valores = [empresa_id, nombre, inventario, precio, proveedor_id || null]; 
+        const valores = [nombre, inventario, precio, proveedor_id || null]; 
         const resultado = await pool.query(query_insertar, valores); 
 
-        // 4. Devolver el nuevo producto con estado 201.
         res.status(201).json(resultado.rows[0]); 
 
     } catch (error) { 
-        // 5. Manejar error de FK (Foreign Key o Llave Foránea).
-        // Esto ocurre si se envía un 'proveedor_id' que no existe en la tabla 'proveedores'.
-        if (error.code === '23503') { // '23503' es 'foreign_key_violation'.
+        if (error.code === '23503') { 
             return res.status(400).json({ error: 'El proveedor seleccionado no existe.'});
         }
-        console.error("Error al crear producto.",error); 
+        console.error("Error al crear producto.", error); 
         res.status(500).json({ error: 'Error interno del servidor.' }); 
     }
 });
@@ -352,43 +306,35 @@ app.post('/api/productos', verificar_token, async (req, res) => {
  */
 app.put('/api/productos/:id', verificar_token, async (req, res) => { 
     try {
-        // 1. Verificar Rol y obtener datos.
-        const { rol, empresa_id } = req.usuario_actual; // (datos del token).
-        // Obtiene el ID del producto de los parámetros de la URL (ej. /api/productos/15).
+        const { rol } = req.usuario_actual; 
         const producto_id = req.params.id; 
-        const { nombre, inventario, precio, proveedor_id } = req.body; // (datos del body).
+        const { nombre, inventario, precio, proveedor_id } = req.body; 
 
-        if (rol !== 'Gerente') { // (chequeo de rol Gerente).
+        if (rol !== 'Gerente') { 
             return res.status(403).json({ error: 'Acceso denegado. Se requiere rol de Gerente.' }); 
         }
 
-        if (!nombre || inventario === undefined || !precio) { // (validación).
+        if (!nombre || inventario === undefined || !precio) { 
             return res.status(400).json({ error: 'Faltan campos obligatorios (nombre, inventario, precio).' }); 
         }
 
-        // 2. Construir y ejecutar la consulta UPDATE.
         const query_actualizar = `
             UPDATE productos
             SET nombre = $1, inventario = $2, precio = $3, proveedor_id = $4
-            WHERE id = $5 AND empresa_id = $6
-            RETURNING * `; // Es VITAL filtrar por 'empresa_id' además de 'id', para que un Gerente
-           // no pueda actualizar (accidental o maliciosamente) productos de OTRA empresa.
+            WHERE id = $5
+            RETURNING * `; 
 
-        // 3. Parsear los tipos de datos. req.body siempre envía strings.
-        const valores = [nombre, parseInt(inventario, 10), parseFloat(precio), proveedor_id || null, producto_id, empresa_id]; 
+        const valores = [nombre, parseInt(inventario, 10), parseFloat(precio), proveedor_id || null, producto_id]; 
         const resultado = await pool.query(query_actualizar, valores); 
 
-        // 4. Verificar si se actualizó algo.
-        if (resultado.rowCount === 0) { // (rowCount check).
-            // Si rowCount es 0, es porque el ID no existe O no pertenece a esa empresa_id.
-            return res.status(404).json({ error: 'Producto no encontrado o no pertenece a esta empresa.' }); // Error 404 (Not Found).
+        if (resultado.rowCount === 0) { 
+            return res.status(404).json({ error: 'Producto no encontrado.' }); 
         }
 
-        // 5. Devolver el producto actualizado.
-        res.json(resultado.rows[0]); // (respuesta exitosa).
+        res.json(resultado.rows[0]); 
 
     } catch (error) { 
-        if (error.code === '23503') { // (error de FK).
+        if (error.code === '23503') { 
             return res.status(400).json({ error: 'El proveedor seleccionado no existe.'});
         }
         console.error(error); 
@@ -402,35 +348,29 @@ app.put('/api/productos/:id', verificar_token, async (req, res) => {
  */
 app.delete('/api/productos/:id', verificar_token, async (req, res) => { 
     try {
-        // 1. Verificar Rol y obtener datos.
-        const { rol, empresa_id } = req.usuario_actual; // (datos del token).
-        const producto_id = req.params.id; // (datos de params).
+        const { rol } = req.usuario_actual; 
+        const producto_id = req.params.id; 
 
-        if (rol !== 'Gerente') { // (chequeo de rol Gerente).
+        if (rol !== 'Gerente') { 
             return res.status(403).json({ error: 'Acceso denegado. Se requiere rol de Gerente.' }); 
         }
 
-        // 2. Construir y ejecutar la consulta DELETE.
         const query_eliminar = `
             DELETE FROM productos
-            WHERE id = $1 AND empresa_id = $2
+            WHERE id = $1
             RETURNING id 
-        `; // También filtramos por empresa_id por seguridad.
+        `; 
         
-        const resultado = await pool.query(query_eliminar, [producto_id, empresa_id]); 
+        const resultado = await pool.query(query_eliminar, [producto_id]); 
 
-        // 3. Verificar si se eliminó algo.
-        if (resultado.rowCount === 0) { // (rowCount check).
-            return res.status(404).json({ error: 'Producto no encontrado o no pertenece a esta empresa.' }); 
+        if (resultado.rowCount === 0) { 
+            return res.status(404).json({ error: 'Producto no encontrado.' }); 
         }
 
-        // 4. Devolver confirmación.
-        res.status(200).json({ mensaje: `Producto con ID ${producto_id} eliminado con éxito.` }); // HTTP 200 (OK).
+        res.status(200).json({ mensaje: `Producto con ID ${producto_id} eliminado con éxito.` }); 
 
     } catch (error) { 
-        // 5. Manejar error de FK (Foreign Key).
-        // Esto ocurre si el producto está siendo referenciado en la tabla 'detalle_ventas'.
-        if (error.code === '23503') { // (error de FK).
+        if (error.code === '23503') { 
             return res.status(400).json({ error: 'No se puede eliminar el producto porque está asociado a ventas existentes.' }); 
         }
         console.error(error); 
@@ -442,12 +382,27 @@ app.delete('/api/productos/:id', verificar_token, async (req, res) => {
 // Estos endpoints siguen el mismo patrón de 'productos' pero son más simples
 // y (en este caso) no requieren rol de 'Gerente'.
 
-// GET /api/clientes (Leer todos)
+// GET /api/clientes (Leer todos con ordenamiento opcional)
 app.get('/api/clientes', verificar_token, async (req, res) => { 
     try {
-        const { empresa_id } = req.usuario_actual; // (filtrar por empresa).
-        const query_clientes = 'SELECT * FROM clientes WHERE empresa_id = $1 ORDER BY nombre ASC'; 
-        const resultado = await pool.query(query_clientes, [empresa_id]); 
+        const { ordenar_por, orden } = req.query;
+        let col_orden = 'nombre';
+        let dir_orden = 'ASC';
+
+        if (ordenar_por === 'id') {
+            col_orden = 'id';
+        } else if (ordenar_por === 'nombre') {
+            col_orden = 'nombre';
+        }
+
+        if (orden === 'desc' || orden === 'DESC') {
+            dir_orden = 'DESC';
+        } else if (orden === 'asc' || orden === 'ASC') {
+            dir_orden = 'ASC';
+        }
+
+        const query_clientes = `SELECT * FROM clientes ORDER BY ${col_orden} ${dir_orden}`; 
+        const resultado = await pool.query(query_clientes); 
         res.json(resultado.rows); 
     } catch (error) { 
         console.error("Error al obtener clientes:", error); 
@@ -458,18 +413,17 @@ app.get('/api/clientes', verificar_token, async (req, res) => {
 // POST /api/clientes (Crear uno)
 app.post('/api/clientes', verificar_token, async (req, res) => { 
     try {
-        const { empresa_id } = req.usuario_actual; // (asociar a empresa).
         const { nombre, telefono } = req.body; 
 
-        if (!nombre) { // (validación).
+        if (!nombre) { 
             return res.status(400).json({ error: 'El nombre del cliente es obligatorio.' }); 
         }
 
         const query_insertar = `
-            INSERT INTO clientes (empresa_id, nombre, telefono)
-            VALUES ($1, $2, $3)
+            INSERT INTO clientes (nombre, telefono)
+            VALUES ($1, $2)
             RETURNING * `; 
-        const valores = [empresa_id, nombre, telefono || null]; // (usar null).
+        const valores = [nombre, telefono || null]; 
         const resultado = await pool.query(query_insertar, valores); 
         res.status(201).json(resultado.rows[0]); 
     } catch (error) { 
@@ -481,24 +435,23 @@ app.post('/api/clientes', verificar_token, async (req, res) => {
 // PUT /api/clientes/:id (Actualizar uno)
 app.put('/api/clientes/:id', verificar_token, async (req, res) => { 
     try {
-        const { empresa_id } = req.usuario_actual; // (filtro de seguridad).
         const cliente_id = req.params.id; 
         const { nombre, telefono } = req.body; 
 
-        if (!nombre) { // (validación).
+        if (!nombre) { 
             return res.status(400).json({ error: 'El nombre del cliente es obligatorio.' }); 
         }
 
         const query_actualizar = `
             UPDATE clientes
             SET nombre = $1, telefono = $2
-            WHERE id = $3 AND empresa_id = $4
-            RETURNING * `; // (filtro de seguridad).
-        const valores = [nombre, telefono || null, cliente_id, empresa_id]; 
+            WHERE id = $3
+            RETURNING * `; 
+        const valores = [nombre, telefono || null, cliente_id]; 
         const resultado = await pool.query(query_actualizar, valores); 
 
-        if (resultado.rowCount === 0) { // (rowCount check 404).
-            return res.status(404).json({ error: 'Cliente no encontrado o no pertenece a esta empresa.' }); 
+        if (resultado.rowCount === 0) { 
+            return res.status(404).json({ error: 'Cliente no encontrado.' }); 
         }
         res.json(resultado.rows[0]); 
     } catch (error) { 
@@ -510,23 +463,22 @@ app.put('/api/clientes/:id', verificar_token, async (req, res) => {
 // DELETE /api/clientes/:id (Eliminar uno)
 app.delete('/api/clientes/:id', verificar_token, async (req, res) => { 
     try {
-        const { empresa_id } = req.usuario_actual; // (filtro de seguridad).
         const cliente_id = req.params.id; 
 
         const query_eliminar = `
             DELETE FROM clientes
-            WHERE id = $1 AND empresa_id = $2
+            WHERE id = $1
             RETURNING id 
-        `; // (filtro de seguridad).
-        const resultado = await pool.query(query_eliminar, [cliente_id, empresa_id]); 
+        `; 
+        const resultado = await pool.query(query_eliminar, [cliente_id]); 
 
-        if (resultado.rowCount === 0) { // (rowCount check 404).
-            return res.status(404).json({ error: 'Cliente no encontrado o no pertenece a esta empresa.' }); 
+        if (resultado.rowCount === 0) { 
+            return res.status(404).json({ error: 'Cliente no encontrado.' }); 
         }
         res.status(200).json({ mensaje: `Cliente con ID ${cliente_id} eliminado con éxito.` }); 
 
     } catch (error) { 
-        if (error.code === '23503') { // (error de FK en 'ventas').
+        if (error.code === '23503') { 
             return res.status(400).json({ error: 'No se puede eliminar el cliente porque está asociado a ventas existentes.' }); 
         }
         console.error("Error al eliminar cliente:", error); 
@@ -542,17 +494,16 @@ app.delete('/api/clientes/:id', verificar_token, async (req, res) => {
  */
 app.get('/api/reportes/inventario_bajo', verificar_token, async (req, res) => { 
     try {
-        const { empresa_id } = req.usuario_actual; // (filtro de seguridad).
-        const umbral_inventario = 5; // Umbral "quemado" (hardcoded).
+        const umbral_inventario = 5; 
 
         const query = `
             SELECT id, nombre, inventario 
             FROM productos 
-            WHERE empresa_id = $1 AND inventario < $2 
+            WHERE inventario < $1 
             ORDER BY inventario ASC
-        `; // (query de filtro).
+        `; 
         
-        const resultado = await pool.query(query, [empresa_id, umbral_inventario]); 
+        const resultado = await pool.query(query, [umbral_inventario]); 
         res.json(resultado.rows); 
 
     } catch (error) { 
@@ -567,20 +518,18 @@ app.get('/api/reportes/inventario_bajo', verificar_token, async (req, res) => {
  */
 app.get('/api/reportes/ventas_recientes', verificar_token, async (req, res) => { 
     try {
-        const { empresa_id } = req.usuario_actual; // (filtro de seguridad).
-        const limite_ventas = 5; // Límite "quemado".
+        const limite_ventas = 5; 
 
         const query = `
             SELECT 
                 v.id, v.fecha, v.total, c.nombre AS nombre_cliente 
             FROM ventas v
             LEFT JOIN clientes c ON v.cliente_id = c.id 
-            WHERE v.empresa_id = $1 
             ORDER BY v.fecha DESC 
-            LIMIT $2
-        `; // (JOIN, ORDER BY DESC y LIMIT).
+            LIMIT $1
+        `; 
         
-        const resultado = await pool.query(query, [empresa_id, limite_ventas]); 
+        const resultado = await pool.query(query, [limite_ventas]); 
         
         // Formatear datos (Transformación).
         // Esto es una buena práctica para que el frontend reciba los datos listos para mostrar.
@@ -605,12 +554,9 @@ app.get('/api/reportes/ventas_recientes', verificar_token, async (req, res) => {
  */
 app.get('/api/reportes/ventas_filtradas', verificar_token, async (req, res) => {
     try {
-        const { empresa_id } = req.usuario_actual; // (filtro de seguridad).
-        // Los filtros de fecha vienen por "Query Parameters" (parámetros de consulta).
-        // ej. /api/reportes/ventas_filtradas?fecha_inicio=2025-01-01&fecha_fin=2025-01-31
         const { fecha_inicio, fecha_fin } = req.query; 
 
-        if (!fecha_inicio || !fecha_fin) { // (validación de params).
+        if (!fecha_inicio || !fecha_fin) { 
             return res.status(400).json({ error: 'Se requieren parámetros fecha_inicio y fecha_fin (YYYY-MM-DD).' });
         }
 
@@ -619,20 +565,16 @@ app.get('/api/reportes/ventas_filtradas', verificar_token, async (req, res) => {
                 v.id, v.fecha, v.total, c.nombre AS nombre_cliente 
             FROM ventas v
             LEFT JOIN clientes c ON v.cliente_id = c.id 
-            WHERE v.empresa_id = $1 
-            AND v.fecha >= $2 
-            AND v.fecha < ($3::date + '1 day'::interval)
+            WHERE v.fecha >= $1 
+            AND v.fecha < ($2::date + '1 day'::interval)
             ORDER BY v.fecha DESC
         `;
-        // Nota: Se usa "< ($3::date + '1 day'::interval)" para incluir
-        // correctamente todo el día de 'fecha_fin' (hasta las 23:59:59).
 
-        const resultado = await pool.query(query, [empresa_id, fecha_inicio, fecha_fin]);
+        const resultado = await pool.query(query, [fecha_inicio, fecha_fin]);
         
-        // (Formateo de datos para el frontend).
         const ventas_formateadas = resultado.rows.map(venta => ({
             id: venta.id,
-            fecha: new Date(venta.fecha).toLocaleString('es-MX', { /*...opciones...*/ }),
+            fecha: new Date(venta.fecha).toLocaleString('es-MX'),
             total: parseFloat(venta.total).toFixed(2),
             cliente: venta.nombre_cliente || 'Venta General'
         }));
@@ -650,10 +592,8 @@ app.get('/api/reportes/ventas_filtradas', verificar_token, async (req, res) => {
  * Propósito: Ruta protegida para la pág. de reportes. Obtiene compras en un rango de fechas.
  */
 app.get('/api/reportes/compras_filtradas', verificar_token, async (req, res) => {
-    // Esta ruta es casi idéntica a 'ventas_filtradas', solo cambian las tablas.
     try {
-        const { empresa_id } = req.usuario_actual;
-        const { fecha_inicio, fecha_fin } = req.query; // (query params).
+        const { fecha_inicio, fecha_fin } = req.query; 
 
         if (!fecha_inicio || !fecha_fin) {
             return res.status(400).json({ error: 'Se requieren parámetros fecha_inicio y fecha_fin (YYYY-MM-DD).' });
@@ -664,18 +604,16 @@ app.get('/api/reportes/compras_filtradas', verificar_token, async (req, res) => 
                 c.id, c.fecha, c.total, p.nombre AS nombre_proveedor 
             FROM compras c
             LEFT JOIN proveedores p ON c.proveedor_id = p.id 
-            WHERE c.empresa_id = $1 
-            AND c.fecha >= $2 
-            AND c.fecha < ($3::date + '1 day'::interval)
+            WHERE c.fecha >= $1 
+            AND c.fecha < ($2::date + '1 day'::interval)
             ORDER BY c.fecha DESC
         `;
         
-        const resultado = await pool.query(query, [empresa_id, fecha_inicio, fecha_fin]);
+        const resultado = await pool.query(query, [fecha_inicio, fecha_fin]);
         
-        // (Formateo de datos).
         const compras_formateadas = resultado.rows.map(compra => ({
             id: compra.id,
-            fecha: new Date(compra.fecha).toLocaleString('es-MX', { /*...opciones...*/ }),
+            fecha: new Date(compra.fecha).toLocaleString('es-MX'),
             total: parseFloat(compra.total).toFixed(2),
             proveedor: compra.nombre_proveedor || 'Compra General'
         }));
@@ -693,46 +631,38 @@ app.get('/api/reportes/compras_filtradas', verificar_token, async (req, res) => 
 // POST /api/usuarios (Crear uno)
 app.post('/api/usuarios', verificar_token, async (req, res) => { 
     
-    // 1. Verificar rol 'Gerente' de QUIEN HACE LA PETICIÓN.
-    const { rol: rol_gerente, empresa_id: empresa_id_gerente } = req.usuario_actual; 
+    const { rol: rol_gerente } = req.usuario_actual; 
 
-    if (rol_gerente !== 'Gerente') { // (chequeo de rol Gerente).
+    if (rol_gerente !== 'Gerente') { 
         return res.status(403).json({ error: 'Acceso denegado. Solo los Gerentes pueden crear usuarios.' }); 
     }
 
-    // 2. Obtener datos del NUEVO usuario del body.
-    const { email, contrasena, rol: rol_nuevo } = req.body; 
+    const { email, contrasena, rol: rol_nuevo, nombre_completo } = req.body; 
 
-    // 3. Validación de datos.
-    if (!email || !contrasena || !rol_nuevo) { 
-        return res.status(400).json({ error: 'Faltan campos obligatorios (email, contrasena, rol).' }); 
+    if (!email || !contrasena || !rol_nuevo || !nombre_completo) { 
+        return res.status(400).json({ error: 'Faltan campos obligatorios (email, contrasena, nombre_completo, rol).' }); 
     }
     if (rol_nuevo !== 'Gerente' && rol_nuevo !== 'Empleado') { 
         return res.status(400).json({ error: 'El rol debe ser "Gerente" o "Empleado".' }); 
     }
 
-    // 4. Hashear la contraseña del nuevo usuario.
-    const salt = await bcrypt.genSalt(10); // (salt).
-    const contrasena_hash = await bcrypt.hash(contrasena, salt); // (hash).
+    const salt = await bcrypt.genSalt(10); 
+    const contrasena_hash = await bcrypt.hash(contrasena, salt); 
 
-    // 5. Insertar en la BD.
     try {
         const query_insertar = `
-            INSERT INTO usuarios (email, contrasena_hash, empresa_id, rol)
+            INSERT INTO usuarios (email, contrasena_hash, nombre_completo, rol)
             VALUES ($1, $2, $3, $4)
-            RETURNING id, email, rol, empresa_id
-        `; // (query INSERT).
+            RETURNING id, email, nombre_completo, rol, fecha_registro
+        `; 
         
-        // El nuevo usuario se crea bajo la misma empresa_id del Gerente que lo crea.
-        const valores = [email, contrasena_hash, empresa_id_gerente, rol_nuevo]; 
-        
+        const valores = [email, contrasena_hash, nombre_completo, rol_nuevo]; 
         const resultado = await pool.query(query_insertar, valores); 
 
-        // Devuelve el nuevo usuario (sin la contraseña).
         res.status(201).json(resultado.rows[0]); 
 
     } catch (error) { 
-        if (error.code === '23505') { // (error de email duplicado).
+        if (error.code === '23505') { 
             return res.status(400).json({ error: 'El correo electrónico ya está en uso.' }); 
         }
         console.error("Error al crear usuario:", error); 
@@ -742,25 +672,21 @@ app.post('/api/usuarios', verificar_token, async (req, res) => {
 
 // GET /api/usuarios (Leer todos)
 app.get('/api/usuarios', verificar_token, async (req, res) => { 
-    // 1. Verificar rol 'Gerente'.
-    const { rol: rol_gerente, empresa_id: empresa_id_gerente } = req.usuario_actual; 
+    const { rol: rol_gerente } = req.usuario_actual; 
 
-    if (rol_gerente !== 'Gerente') { // (chequeo de rol Gerente).
+    if (rol_gerente !== 'Gerente') { 
         return res.status(403).json({ error: 'Acceso denegado. Solo los Gerentes pueden listar usuarios.' }); 
     }
 
-    // 2. Consultar la BD.
     try {
         const query_listar = `
-            SELECT id, email, rol 
+            SELECT id, email, nombre_completo, rol, fecha_registro
             FROM usuarios
-            WHERE empresa_id = $1
             ORDER BY email ASC
-        `; // ¡IMPORTANTE: Nunca seleccionar la columna contrasena_hash!
+        `; 
         
-        const resultado = await pool.query(query_listar, [empresa_id_gerente]); 
-
-        res.json(resultado.rows); // (devolver lista).
+        const resultado = await pool.query(query_listar); 
+        res.json(resultado.rows); 
 
     } catch (error) { 
         console.error("Error al listar usuarios:", error); 
@@ -770,44 +696,34 @@ app.get('/api/usuarios', verificar_token, async (req, res) => {
 
 // PUT /api/usuarios/:id (Actualizar uno)
 app.put('/api/usuarios/:id', verificar_token, async (req, res) => { 
-    // 1. Verificar Rol Gerente y obtener IDs.
-    const { rol: rol_gerente, empresa_id: empresa_id_gerente, id: id_gerente_actual } = req.usuario_actual; 
+    const { rol: rol_gerente } = req.usuario_actual; 
     const usuario_id_a_modificar = req.params.id; 
-    const { rol: nuevo_rol } = req.body; // Solo permitimos cambiar el rol.
+    const { rol: nuevo_rol } = req.body; 
 
-    if (rol_gerente !== 'Gerente') { // (chequeo de rol Gerente).
+    if (rol_gerente !== 'Gerente') { 
         return res.status(403).json({ error: 'Acceso denegado. Solo los Gerentes pueden modificar usuarios.' }); 
     }
 
-    // 2. Validación del nuevo rol.
     if (!nuevo_rol || (nuevo_rol !== 'Gerente' && nuevo_rol !== 'Empleado')) { 
         return res.status(400).json({ error: 'El rol proporcionado es inválido. Debe ser "Gerente" o "Empleado".' }); 
     }
 
-    // 3. (OPCIONAL) Validación de seguridad (actualmente comentada).
-    // Esta lógica impide que un Gerente se quite el rol a sí mismo,
-    // lo cual lo bloquearía fuera del módulo de usuarios.
-    // if (parseInt(usuario_id_a_modificar, 10) === id_gerente_actual) {
-    //     return res.status(400).json({ error: 'Un Gerente no puede modificar su propio rol.' });
-    // }
-
-    // 4. Ejecutar UPDATE.
     try {
         const query_actualizar = `
             UPDATE usuarios
             SET rol = $1
-            WHERE id = $2 AND empresa_id = $3
+            WHERE id = $2
             RETURNING id, email, rol
-        `; // (filtro de seguridad).
+        `; 
         
-        const valores = [nuevo_rol, usuario_id_a_modificar, empresa_id_gerente]; 
+        const valores = [nuevo_rol, usuario_id_a_modificar]; 
         const resultado = await pool.query(query_actualizar, valores); 
 
-        if (resultado.rowCount === 0) { // (rowCount check 404).
-            return res.status(404).json({ error: 'Usuario no encontrado o no pertenece a esta empresa.' }); 
+        if (resultado.rowCount === 0) { 
+            return res.status(404).json({ error: 'Usuario no encontrado.' }); 
         }
 
-        res.json(resultado.rows[0]); // (devolver usuario actualizado).
+        res.json(resultado.rows[0]); 
 
     } catch (error) { 
         console.error("Error al actualizar usuario:", error); 
@@ -817,31 +733,28 @@ app.put('/api/usuarios/:id', verificar_token, async (req, res) => {
 
 // DELETE /api/usuarios/:id (Eliminar uno)
 app.delete('/api/usuarios/:id', verificar_token, async (req, res) => { 
-    // 1. Verificar Rol Gerente y obtener IDs.
-    const { rol: rol_gerente, empresa_id: empresa_id_gerente, id: id_gerente_actual } = req.usuario_actual; 
-    const usuario_id_a_eliminar = parseInt(req.params.id, 10); // (parsear ID).
+    const { rol: rol_gerente, id: id_gerente_actual } = req.usuario_actual; 
+    const usuario_id_a_eliminar = parseInt(req.params.id, 10); 
 
-    if (rol_gerente !== 'Gerente') { // (chequeo de rol Gerente).
+    if (rol_gerente !== 'Gerente') { 
         return res.status(403).json({ error: 'Acceso denegado. Solo los Gerentes pueden eliminar usuarios.' }); 
     }
 
-    // 2. (IMPORTANTE) Validación de Seguridad: Impedir auto-eliminación.
     if (usuario_id_a_eliminar === id_gerente_actual) { 
         return res.status(400).json({ error: 'Un Gerente no puede eliminarse a sí mismo.' }); 
     }
 
-    // 3. Ejecutar DELETE.
     try {
         const query_eliminar = `
             DELETE FROM usuarios
-            WHERE id = $1 AND empresa_id = $2
+            WHERE id = $1
             RETURNING id
-        `; // (filtro de seguridad).
+        `; 
         
-        const resultado = await pool.query(query_eliminar, [usuario_id_a_eliminar, empresa_id_gerente]); 
+        const resultado = await pool.query(query_eliminar, [usuario_id_a_eliminar]); 
 
-        if (resultado.rowCount === 0) { // (rowCount check 404).
-            return res.status(404).json({ error: 'Usuario no encontrado o no pertenece a esta empresa.' }); 
+        if (resultado.rowCount === 0) { 
+            return res.status(404).json({ error: 'Usuario no encontrado.' }); 
         }
 
         res.status(200).json({ mensaje: `Usuario con ID ${usuario_id_a_eliminar} eliminado con éxito.` }); 
@@ -854,19 +767,32 @@ app.delete('/api/usuarios/:id', verificar_token, async (req, res) => {
 
 
 // --- CRUD de Proveedores ---
-// Siguen el mismo patrón que el CRUD de Clientes.
 
-// GET /api/proveedores (Leer todos)
+// GET /api/proveedores (Leer todos con ordenamiento opcional)
 app.get('/api/proveedores', verificar_token, async (req, res) => {
-    const { empresa_id } = req.usuario_actual; // (filtro de seguridad).
     try {
+        const { ordenar_por, orden } = req.query;
+        let col_orden = 'nombre';
+        let dir_orden = 'ASC';
+
+        if (ordenar_por === 'id') {
+            col_orden = 'id';
+        } else if (ordenar_por === 'nombre') {
+            col_orden = 'nombre';
+        }
+
+        if (orden === 'desc' || orden === 'DESC') {
+            dir_orden = 'DESC';
+        } else if (orden === 'asc' || orden === 'ASC') {
+            dir_orden = 'ASC';
+        }
+
         const query_listar = `
             SELECT id, nombre, telefono, email, direccion
             FROM proveedores
-            WHERE empresa_id = $1
-            ORDER BY nombre ASC
+            ORDER BY ${col_orden} ${dir_orden}
         `;
-        const resultado = await pool.query(query_listar, [empresa_id]);
+        const resultado = await pool.query(query_listar);
         res.json(resultado.rows);
     } catch (error) {
         console.error("Error al listar proveedores:", error);
@@ -876,24 +802,23 @@ app.get('/api/proveedores', verificar_token, async (req, res) => {
 
 // POST /api/proveedores (Crear uno)
 app.post('/api/proveedores', verificar_token, async (req, res) => {
-    const { empresa_id } = req.usuario_actual; // (asociar a empresa).
     const { nombre, telefono, email, direccion } = req.body;
 
-    if (!nombre) { // (validación).
+    if (!nombre) { 
         return res.status(400).json({ error: 'El nombre del proveedor es obligatorio.' });
     }
     try {
         const query_insertar = `
-            INSERT INTO proveedores (empresa_id, nombre, telefono, email, direccion)
-            VALUES ($1, $2, $3, $4, $5)
+            INSERT INTO proveedores (nombre, telefono, email, direccion)
+            VALUES ($1, $2, $3, $4)
             RETURNING *
         `;
-        const valores = [ empresa_id, nombre, telefono || null, email || null, direccion || null ];
+        const valores = [ nombre, telefono || null, email || null, direccion || null ];
         const resultado = await pool.query(query_insertar, valores);
         res.status(201).json(resultado.rows[0]);
     } catch (error) {
-        if (error.code === '23505') { // (error de nombre duplicado).
-            return res.status(400).json({ error: `El proveedor con el nombre "${nombre}" ya existe para esta empresa.` });
+        if (error.code === '23505') { 
+            return res.status(400).json({ error: `El proveedor con el nombre "${nombre}" ya existe.` });
         }
         console.error("Error al crear proveedor:", error);
         res.status(500).json({ error: 'Error interno del servidor.' });
@@ -903,24 +828,23 @@ app.post('/api/proveedores', verificar_token, async (req, res) => {
 // PUT /api/proveedores/:id (Actualizar uno)
 app.put('/api/proveedores/:id', verificar_token, async (req, res) => {
     try {
-        const { empresa_id } = req.usuario_actual; // (filtro de seguridad).
         const proveedor_id = req.params.id; 
         const { nombre, telefono, email, direccion } = req.body;
 
-        if (!nombre) { // (validación).
+        if (!nombre) { 
             return res.status(400).json({ error: 'El nombre del proveedor es obligatorio.' });
         }
 
         const query_actualizar = `
             UPDATE proveedores
             SET nombre = $1, telefono = $2, email = $3, direccion = $4
-            WHERE id = $5 AND empresa_id = $6
-            RETURNING * `; // (filtro de seguridad).
-        const valores = [ nombre, telefono || null, email || null, direccion || null, proveedor_id, empresa_id ];
+            WHERE id = $5
+            RETURNING * `; 
+        const valores = [ nombre, telefono || null, email || null, direccion || null, proveedor_id ];
         const resultado = await pool.query(query_actualizar, valores);
 
-        if (resultado.rowCount === 0) { // (rowCount check 404).
-            return res.status(404).json({ error: 'Proveedor no encontrado o no pertenece a esta empresa.' });
+        if (resultado.rowCount === 0) { 
+            return res.status(404).json({ error: 'Proveedor no encontrado.' });
         }
         res.json(resultado.rows[0]);
     } catch (error) {
@@ -932,21 +856,20 @@ app.put('/api/proveedores/:id', verificar_token, async (req, res) => {
 // DELETE /api/proveedores/:id (Eliminar uno)
 app.delete('/api/proveedores/:id', verificar_token, async (req, res) => {
     try {
-        const { empresa_id } = req.usuario_actual; // (filtro de seguridad).
         const proveedor_id = req.params.id; 
         const query_eliminar = `
             DELETE FROM proveedores
-            WHERE id = $1 AND empresa_id = $2
+            WHERE id = $1
             RETURNING id 
         `;
-        const resultado = await pool.query(query_eliminar, [proveedor_id, empresa_id]);
+        const resultado = await pool.query(query_eliminar, [proveedor_id]);
 
-        if (resultado.rowCount === 0) { // (rowCount check 404).
-            return res.status(404).json({ error: 'Proveedor no encontrado o no pertenece a esta empresa.' });
+        if (resultado.rowCount === 0) { 
+            return res.status(404).json({ error: 'Proveedor no encontrado.' });
         }
         res.status(200).json({ mensaje: `Proveedor con ID ${proveedor_id} eliminado con éxito.` });
     } catch (error) {
-        if (error.code === '23503') { // (error de FK en 'productos').
+        if (error.code === '23503') { 
             return res.status(400).json({ error: 'No se puede eliminar el proveedor porque está asociado a otros registros (ej. productos).' });
         }
         console.error("Error al eliminar proveedor:", error);
@@ -956,22 +879,21 @@ app.delete('/api/proveedores/:id', verificar_token, async (req, res) => {
 
 // --- Endpoints de Compras (Gestión de Inventario Entrante) ---
 
-// Endpoint: GET /api/compras (Con filtros dinámicos)
+// Endpoint: GET /api/compras (Con filtros dinámicos y ordenamiento)
 app.get('/api/compras', verificar_token, async (req, res) => {
     try {
-        const { empresa_id } = req.usuario_actual;
-        const { fecha_inicio, fecha_fin, proveedor_id, compra_id } = req.query;
+        const { fecha_inicio, fecha_fin, proveedor_id, compra_id, ordenar_por, orden } = req.query;
 
         let query = `
             SELECT
                 c.id, c.fecha, c.total, p.nombre AS nombre_proveedor
             FROM compras c
             LEFT JOIN proveedores p ON c.proveedor_id = p.id
-            WHERE c.empresa_id = $1
+            WHERE 1=1
         `;
 
-        const valores = [empresa_id];
-        let contador = 2;
+        const valores = [];
+        let contador = 1;
 
         if (compra_id) {
             query += ` AND c.id = $${contador}`;
@@ -997,7 +919,24 @@ app.get('/api/compras', verificar_token, async (req, res) => {
             contador++;
         }
 
-        query += ` ORDER BY c.fecha DESC`;
+        let col_orden = 'c.fecha';
+        let dir_orden = 'DESC';
+
+        if (ordenar_por === 'id') {
+            col_orden = 'c.id';
+        } else if (ordenar_por === 'fecha') {
+            col_orden = 'c.fecha';
+        } else if (ordenar_por === 'total') {
+            col_orden = 'c.total';
+        }
+
+        if (orden === 'desc' || orden === 'DESC') {
+            dir_orden = 'DESC';
+        } else if (orden === 'asc' || orden === 'ASC') {
+            dir_orden = 'ASC';
+        }
+
+        query += ` ORDER BY ${col_orden} ${dir_orden}`;
 
         const resultado = await pool.query(query, valores);
 
@@ -1022,12 +961,8 @@ app.get('/api/compras', verificar_token, async (req, res) => {
  * Requiere: Transacción SQL.
  */
 app.post('/api/compras', verificar_token, async (req, res) => {
-    // 1. Obtener datos.
-    const { empresa_id } = req.usuario_actual; // (datos del token).
-    // 'productos' es un array: [{ producto_id, cantidad, costo_unitario }, ...]
     const { proveedor_id, productos } = req.body; 
 
-    // 2. Validación (Nivel de array y nivel de item).
     if (!productos || productos.length === 0) {
         return res.status(400).json({ error: 'La lista de productos no puede estar vacía.' });
     }
@@ -1037,44 +972,36 @@ app.post('/api/compras', verificar_token, async (req, res) => {
         }
     }
 
-    // 3. Adquirir Cliente para Transacción.
-    const cliente = await pool.connect(); // (obtener cliente).
+    const cliente = await pool.connect(); 
 
     try {
-        // --- INICIO DE LA TRANSACCIÓN ---
-        await cliente.query('BEGIN'); // (BEGIN).
+        await cliente.query('BEGIN'); 
 
-        // 4. Calcular el total (server-side).
-        // Es más seguro calcular el total en el backend que confiar en el frontend.
         let total_compra = 0;
         for (const prod of productos) {
             total_compra += prod.cantidad * prod.costo_unitario;
         }
-        total_compra = parseFloat(total_compra.toFixed(2)); // (asegurar decimales).
+        total_compra = parseFloat(total_compra.toFixed(2)); 
 
-        // 5. Operación 1: Insertar la cabecera 'compras'.
         const query_compra = `
-            INSERT INTO compras (empresa_id, proveedor_id, total)
-            VALUES ($1, $2, $3)
+            INSERT INTO compras (proveedor_id, total)
+            VALUES ($1, $2)
             RETURNING id
-        `; // (query INSERT).
-        const resultado_compra = await cliente.query(query_compra, [empresa_id, proveedor_id || null, total_compra]);
-        const nueva_compra_id = resultado_compra.rows[0].id; // (obtener ID).
+        `; 
+        const resultado_compra = await cliente.query(query_compra, [proveedor_id || null, total_compra]);
+        const nueva_compra_id = resultado_compra.rows[0].id; 
 
-        // 6. Operaciones 2...N: Bucle para detalles y actualización de stock.
         const query_detalle_base = `
             INSERT INTO detalle_compras (compra_id, producto_id, cantidad, costo_unitario)
             VALUES ($1, $2, $3, $4)
         `;
-        // Esta es la consulta clave para la Tarea #7 (Aumentar stock).
         const query_update_stock = `
             UPDATE productos 
             SET inventario = inventario + $1 
-            WHERE id = $2 AND empresa_id = $3
+            WHERE id = $2
         `;
 
         for (const prod of productos) {
-            // 6a. Insertar en 'detalle_compras'.
             await cliente.query(query_detalle_base, [
                 nueva_compra_id,
                 prod.producto_id,
@@ -1082,112 +1009,87 @@ app.post('/api/compras', verificar_token, async (req, res) => {
                 prod.costo_unitario
             ]);
 
-            // 6b. Actualizar (AUMENTAR) el stock en 'productos'.
             await cliente.query(query_update_stock, [
                 prod.cantidad, 
-                prod.producto_id, 
-                empresa_id // (filtro de seguridad).
+                prod.producto_id
             ]);
         }
 
-        // --- FIN DE LA TRANSACCIÓN (Confirmar) ---
-        await cliente.query('COMMIT'); // (COMMIT).
+        await cliente.query('COMMIT'); 
 
-        // Mensaje de éxito actualizado para reflejar la actualización de inventario.
         res.status(201).json({ mensaje: 'Compra registrada con éxito (inventario actualizado).', compra_id: nueva_compra_id, total: total_compra });
 
     } catch (error) {
-        // --- ERROR (Deshacer todo) ---
-        await cliente.query('ROLLBACK'); // (ROLLBACK).
+        await cliente.query('ROLLBACK'); 
 
-         if (error.code === '23503') { // (error de FK).
+        if (error.code === '23503') { 
             return res.status(400).json({ error: 'Error de referencia: El proveedor o uno de los productos no existe.' });
         }
 
         console.error("Error al registrar compra:", error);
-        // Devuelve el mensaje de error si existe (ej. de un 'throw new Error').
         res.status(400).json({ error: error.message || 'Error interno del servidor al registrar la compra.' });
 
     } finally {
-        cliente.release(); // (liberar cliente).
+        cliente.release(); 
     }
 });
 
 /*
  * Endpoint: POST /api/ventas
- * Propósito: Ruta protegida para registrar una venta y DESCONTAR el stock.
+ * Propósito: Ruta protegida para registrar una venta y DESCONTAR el stock, rastreando el usuario que la realiza.
  * Requiere: Transacción SQL con bloqueo de filas (SELECT FOR UPDATE).
  */
 app.post('/api/ventas', verificar_token, async (req, res) => { 
-
-    // 1. Obtener datos.
-    const { empresa_id } = req.usuario_actual; // (datos del token).
-    // 'productos_vendidos' es un array: [{ producto_id, cantidad }, ...]
+    const { id: usuario_id } = req.usuario_actual; 
     const { cliente_id, productos_vendidos } = req.body; 
 
-    if (!productos_vendidos || productos_vendidos.length === 0) { // (validación).
+    if (!productos_vendidos || productos_vendidos.length === 0) { 
         return res.status(400).json({ error: 'La lista de productos no puede estar vacía.' }); 
     }
 
-    // 2. Adquirir Cliente para Transacción.
-    const cliente = await pool.connect(); // (obtener cliente).
+    const cliente = await pool.connect(); 
 
     try {
-        // --- INICIO DE LA TRANSACCIÓN ---
-        await cliente.query('BEGIN'); // (BEGIN).
+        await cliente.query('BEGIN'); 
 
-        // 3. (LÓGICA AVANZADA) Obtener productos y BLOQUEAR las filas.
-        const ids_productos = productos_vendidos.map(p => p.producto_id); // (obtener IDs).
+        const ids_productos = productos_vendidos.map(p => p.producto_id); 
         
-        // "SELECT ... FOR UPDATE" aplica un Bloqueo de Fila (Row-Level Lock).
-        // Esto previene la "condición de carrera" (race condition) donde dos ventas
-        // podrían intentar vender el último item del stock al mismo tiempo.
-        // La segunda transacción esperará a que la primera termine (COMMIT o ROLLBACK).
         const query_productos = `
             SELECT id, inventario, precio 
             FROM productos 
-            WHERE empresa_id = $1 AND id = ANY($2::int[])
+            WHERE id = ANY($1::int[])
             FOR UPDATE
         `; 
-        const resultado_productos = await cliente.query(query_productos, [empresa_id, ids_productos]); 
+        const resultado_productos = await cliente.query(query_productos, [ids_productos]); 
 
-        // 4. Validar inventario y calcular el total (Server-Side).
         let total_venta = 0; 
-        // Convertimos las filas en un Map para acceso rápido (O(1)).
         const mapa_productos = new Map(resultado_productos.rows.map(p => [p.id, p])); 
 
         for (const producto_solicitado of productos_vendidos) { 
             const producto_db = mapa_productos.get(producto_solicitado.producto_id); 
 
-            if (!producto_db) { // (verificar existencia).
-                // Lanzamos un error que será capturado por el 'catch' y ejecutará un ROLLBACK.
-                throw new Error(`El producto con ID ${producto_solicitado.producto_id} no existe o no pertenece a esta empresa.`); 
+            if (!producto_db) { 
+                throw new Error(`El producto con ID ${producto_solicitado.producto_id} no existe.`); 
             }
 
-            // (VALIDACIÓN CRÍTICA DE STOCK)
             if (producto_db.inventario < producto_solicitado.cantidad) { 
-                // Lanza error si no hay stock, detiene la ejecución y hace ROLLBACK.
-                throw new Error(`Inventario insuficiente para el producto: ${producto_db.nombre}`); 
+                throw new Error(`Inventario insuficiente para el producto con ID: ${producto_solicitado.id || producto_solicitado.producto_id}`); 
             }
 
-            // Calcula el total usando el precio de la BD (más seguro).
             total_venta += producto_db.precio * producto_solicitado.cantidad; 
         }
 
-        // 5. Operación 1: Insertar la cabecera 'ventas'.
         const query_venta = `
-            INSERT INTO ventas (empresa_id, cliente_id, total)
+            INSERT INTO ventas (cliente_id, total, usuario_id)
             VALUES ($1, $2, $3)
             RETURNING id
         `; 
-        const resultado_venta = await cliente.query(query_venta, [empresa_id, cliente_id, total_venta]); 
-        const nueva_venta_id = resultado_venta.rows[0].id; // (obtener ID).
+        const resultado_venta = await cliente.query(query_venta, [cliente_id || null, total_venta, usuario_id]); 
+        const nueva_venta_id = resultado_venta.rows[0].id; 
 
-        // 6. Operaciones 2...N: Bucle para detalles y descuento de stock.
         for (const producto_solicitado of productos_vendidos) { 
             const producto_db = mapa_productos.get(producto_solicitado.producto_id); 
 
-            // 6a. Insertar en 'detalle_ventas'.
             const query_detalle = `
                 INSERT INTO detalle_ventas (venta_id, producto_id, cantidad, precio_unitario)
                 VALUES ($1, $2, $3, $4)
@@ -1196,10 +1098,9 @@ app.post('/api/ventas', verificar_token, async (req, res) => {
                 nueva_venta_id,
                 producto_solicitado.producto_id,
                 producto_solicitado.cantidad,
-                producto_db.precio // (usar precio de BD).
+                producto_db.precio 
             ]);
 
-            // 6b. Actualizar (DESCONTAR) el stock en 'productos'.
             const query_update_stock = `
                 UPDATE productos
                 SET inventario = inventario - $1
@@ -1208,45 +1109,44 @@ app.post('/api/ventas', verificar_token, async (req, res) => {
             await cliente.query(query_update_stock, [producto_solicitado.cantidad, producto_solicitado.producto_id]); 
         }
 
-        // --- FIN DE LA TRANSACCIÓN (Confirmar) ---
-        await cliente.query('COMMIT'); // (COMMIT).
+        await cliente.query('COMMIT'); 
         
         res.status(201).json({ mensaje: 'Venta registrada con éxito.', venta_id: nueva_venta_id, total: total_venta }); 
 
     } catch (error) { 
-        // --- ERROR (Deshacer todo) ---
-        await cliente.query('ROLLBACK'); // (ROLLBACK).
-
+        await cliente.query('ROLLBACK'); 
         console.error(error); 
-        // (Buena práctica) Devuelve el mensaje específico del 'throw new Error'.
         res.status(400).json({ error: error.message }); 
 
     } finally { 
-        cliente.release(); // (liberar cliente).
+        cliente.release(); 
     }
 });
 
-// Endpoint: GET /api/ventas (Con filtros dinámicos)
+// Endpoint: GET /api/ventas (Con filtros dinámicos y ordenamiento)
 app.get('/api/ventas', verificar_token, async (req, res) => { 
     try {
-        const { empresa_id } = req.usuario_actual;
-        // Obtenemos los filtros de la URL (query params)
-        const { fecha_inicio, fecha_fin, cliente_id, venta_id } = req.query;
+        const { fecha_inicio, fecha_fin, cliente_id, venta_id, ordenar_por, orden } = req.query;
 
-        // 1. Consulta Base (Siempre filtramos por empresa)
         let query = `
             SELECT 
-                v.id, v.fecha, v.total, c.nombre AS nombre_cliente 
+                v.id, v.fecha, v.total, c.nombre AS nombre_cliente, u.nombre_completo AS nombre_usuario
             FROM ventas v
             LEFT JOIN clientes c ON v.cliente_id = c.id 
-            WHERE v.empresa_id = $1
+            LEFT JOIN usuarios u ON v.usuario_id = u.id
+            WHERE 1=1
         `;
         
-        // 2. Array de valores dinámicos (empezamos con empresa_id)
-        const valores = [empresa_id];
-        let contador = 2; // El siguiente placeholder será $2
+        const valores = [];
+        let contador = 1; 
 
-        // 3. Agregamos filtros si existen
+        // Si el usuario es Empleado, solo puede ver sus propias ventas
+        if (req.usuario_actual.rol === 'Empleado') {
+            query += ` AND v.usuario_id = $${contador}`;
+            valores.push(req.usuario_actual.id);
+            contador++;
+        } 
+
         if (venta_id) {
             query += ` AND v.id = $${contador}`;
             valores.push(venta_id);
@@ -1266,23 +1166,38 @@ app.get('/api/ventas', verificar_token, async (req, res) => {
         }
 
         if (fecha_fin) {
-            // Sumamos 1 día o casteamos para incluir todo el día final
             query += ` AND v.fecha < ($${contador}::date + '1 day'::interval)`;
             valores.push(fecha_fin);
             contador++;
         }
 
-        // 4. Orden final
-        query += ` ORDER BY v.fecha DESC`;
+        let col_orden = 'v.fecha';
+        let dir_orden = 'DESC';
+
+        if (ordenar_por === 'id') {
+            col_orden = 'v.id';
+        } else if (ordenar_por === 'fecha') {
+            col_orden = 'v.fecha';
+        } else if (ordenar_por === 'total') {
+            col_orden = 'v.total';
+        }
+
+        if (orden === 'desc' || orden === 'DESC') {
+            dir_orden = 'DESC';
+        } else if (orden === 'asc' || orden === 'ASC') {
+            dir_orden = 'ASC';
+        }
+
+        query += ` ORDER BY ${col_orden} ${dir_orden}`;
 
         const resultado = await pool.query(query, valores); 
 
-        // 5. Formatear
         const historial_formateado = resultado.rows.map(venta => ({ 
             id: venta.id,
             fecha: new Date(venta.fecha).toLocaleString('es-MX'), 
             total: parseFloat(venta.total).toFixed(2),
-            cliente: venta.nombre_cliente || 'Venta General'
+            cliente: venta.nombre_cliente || 'Venta General',
+            usuario: venta.nombre_usuario || 'Sistema'
         }));
 
         res.json(historial_formateado); 
@@ -1299,43 +1214,45 @@ app.get('/api/ventas', verificar_token, async (req, res) => {
  */
 app.get('/api/ventas/:id', verificar_token, async (req, res) => { 
     try {
-        const { empresa_id } = req.usuario_actual; // (filtro de seguridad).
-        const venta_id = req.params.id; // (datos de params).
+        const venta_id = req.params.id; 
 
-        // 1. Obtener la cabecera de la venta.
         const query_venta = `
             SELECT
-                v.id, v.fecha, v.total, c.nombre AS nombre_cliente
+                v.id, v.fecha, v.total, v.usuario_id, c.nombre AS nombre_cliente, u.nombre_completo AS nombre_usuario
             FROM ventas v
             LEFT JOIN clientes c ON v.cliente_id = c.id
-            WHERE v.id = $1 AND v.empresa_id = $2
-        `; // (filtro de seguridad).
+            LEFT JOIN usuarios u ON v.usuario_id = u.id
+            WHERE v.id = $1
+        `; 
 
-        const resultado_venta = await pool.query(query_venta, [venta_id, empresa_id]); 
+        const resultado_venta = await pool.query(query_venta, [venta_id]); 
 
-        if (resultado_venta.rowCount === 0) { // (rowCount check 404).
-            return res.status(404).json({ error: 'Venta no encontrada o no pertenece a esta empresa.' }); 
+        if (resultado_venta.rowCount === 0) { 
+            return res.status(404).json({ error: 'Venta no encontrada.' }); 
         }
         const venta_cabecera = resultado_venta.rows[0]; 
 
-        // 2. Obtener los detalles (productos) de esa venta.
+        // Si el usuario es Empleado, no puede ver ventas de otros usuarios
+        if (req.usuario_actual.rol === 'Empleado' && venta_cabecera.usuario_id !== req.usuario_actual.id) {
+            return res.status(403).json({ error: 'Acceso denegado. No tienes permisos para ver esta venta.' });
+        } 
+
         const query_detalles = `
             SELECT
                 dv.cantidad, dv.precio_unitario, p.nombre AS nombre_producto, p.id AS producto_id
             FROM detalle_ventas dv
             JOIN productos p ON dv.producto_id = p.id
             WHERE dv.venta_id = $1
-        `; // No requiere filtro de empresa_id aquí, ya que filtramos por venta_id (que sí estaba filtrado).
+        `; 
 
         const resultado_detalles = await pool.query(query_detalles, [venta_id]); 
 
-        // 3. Formatear y combinar la respuesta.
         const respuesta_formateada = { 
             id: venta_cabecera.id,
-            fecha: new Date(venta_cabecera.fecha).toLocaleString('es-MX', { /*...opciones...*/ }),
+            fecha: new Date(venta_cabecera.fecha).toLocaleString('es-MX'),
             total: parseFloat(venta_cabecera.total).toFixed(2),
             cliente: venta_cabecera.nombre_cliente || 'Venta General',
-            // Anida los productos vendidos dentro de la respuesta.
+            vendedor: venta_cabecera.nombre_usuario || 'Desconocido',
             detalles: resultado_detalles.rows.map(detalle => ({
                 producto_id: detalle.producto_id,
                 nombre_producto: detalle.nombre_producto,
@@ -1359,78 +1276,59 @@ app.get('/api/ventas/:id', verificar_token, async (req, res) => {
  */
 app.get("/api/compras/:id", verificar_token, async (req, res) => {
     try {
-      const { empresa_id } = req.usuario_actual; // (filtro de seguridad).
-      const compra_id = req.params.id; // (datos de params).
+        const compra_id = req.params.id; 
 
-    // 1. Obtener la cabecera de la compra.
-    const query_compra = `
+        const query_compra = `
             SELECT
                 c.id, c.fecha, c.total, p.nombre AS nombre_proveedor
             FROM compras c
             LEFT JOIN proveedores p ON c.proveedor_id = p.id
-            WHERE c.id = $1 AND c.empresa_id = $2
-        `; // (filtro de seguridad).
+            WHERE c.id = $1
+        `; 
 
-    const resultado_compra = await pool.query(query_compra, [
-        compra_id,
-        empresa_id,
-    ]);
+        const resultado_compra = await pool.query(query_compra, [compra_id]);
 
-    if (resultado_compra.rowCount === 0) {
-      // (rowCount check 404).
-        return res
-            .status(404)
-            .json({ error: "Compra no encontrada o no pertenece a esta empresa." });
-    }
-    const compra_cabecera = resultado_compra.rows[0];
+        if (resultado_compra.rowCount === 0) {
+            return res.status(404).json({ error: "Compra no encontrada." });
+        }
+        const compra_cabecera = resultado_compra.rows[0];
 
-    // 2. Obtener los detalles (productos) de esa compra.
-    const query_detalles = `
+        const query_detalles = `
             SELECT
                 dc.cantidad, dc.costo_unitario, p.nombre AS nombre_producto, p.id AS producto_id
             FROM detalle_compras dc
             JOIN productos p ON dc.producto_id = p.id
             WHERE dc.compra_id = $1
-        `; // No requiere filtro de empresa_id aquí, ya que filtramos por compra_id (que sí estaba filtrado).
+        `; 
 
-    const resultado_detalles = await pool.query(query_detalles, [compra_id]);
+        const resultado_detalles = await pool.query(query_detalles, [compra_id]);
 
-    // 3. Formatear y combinar la respuesta.
-    const respuesta_formateada = {
-        id: compra_cabecera.id,
-        fecha: new Date(compra_cabecera.fecha).toLocaleString("es-MX", {
-        /*...opciones...*/
-        }),
-        total: parseFloat(compra_cabecera.total).toFixed(2),
-        proveedor: compra_cabecera.nombre_proveedor || "Compra General",
-      // Anida los productos comprados dentro de la respuesta.
-        detalles: resultado_detalles.rows.map((detalle) => ({
-        producto_id: detalle.producto_id,
-        nombre_producto: detalle.nombre_producto,
-        cantidad: detalle.cantidad,
-        costo_unitario: parseFloat(detalle.costo_unitario).toFixed(2),
-        subtotal: (
-          detalle.cantidad * parseFloat(detalle.costo_unitario)
-        ).toFixed(2),
-    })),
-    };
+        const respuesta_formateada = {
+            id: compra_cabecera.id,
+            fecha: new Date(compra_cabecera.fecha).toLocaleString("es-MX"),
+            total: parseFloat(compra_cabecera.total).toFixed(2),
+            proveedor: compra_cabecera.nombre_proveedor || "Compra General",
+            detalles: resultado_detalles.rows.map((node) => ({
+                producto_id: node.producto_id,
+                nombre_producto: node.nombre_producto,
+                cantidad: node.cantidad,
+                costo_unitario: parseFloat(node.costo_unitario).toFixed(2),
+                subtotal: (node.cantidad * parseFloat(node.costo_unitario)).toFixed(2),
+            })),
+        };
 
-    res.json(respuesta_formateada);
-        } catch (error) {
-    console.error("Error al obtener detalles de la compra:", error);
-    res.status(500).json({ error: "Error interno del servidor." });
-}
+        res.json(respuesta_formateada);
+    } catch (error) {
+        console.error("Error al obtener detalles de la compra:", error);
+        res.status(500).json({ error: "Error interno del servidor." });
+    }
 });
 
-
-// --- 4.5. Integración de Rutas de Analytics (Machine Learning) ---
+// --- 4.5. Integración de Rutas de Analytics (SQL Simplificado) ---
 
 /*
  * Importar y montar las rutas de Analytics.
- * Estas rutas implementan modelos de Machine Learning para análisis de datos:
- * - Predicción de tendencia de ventas (Regresión Lineal Simple)
- * - Auditoría de precios (Regresión Lineal Multivariada)
- * - Insights de negocio (Top clientes, Alerta de stock)
+ * Estas rutas han sido simplificadas a consultas SQL puras y se eliminó ml-regression.
  */
 const create_analytics_routes = require('./src/routes/analytics_routes');
 const analytics_router = create_analytics_routes(pool, verificar_token);
@@ -1438,7 +1336,6 @@ app.use('/api/analytics', analytics_router);
 
 // --- 5. Iniciar el Servidor ---
 
-// Pone a la aplicación 'app' a escuchar peticiones HTTP en el puerto definido.
 app.listen(PUERTO, () => {
     console.log(` Servidor corriendo en el puerto ${PUERTO}`);
     console.log(` Ambiente: ${process.env.NODE_ENV || "development"}`);
